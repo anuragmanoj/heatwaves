@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod io;
+
 use std::fmt;
 
 /// Default half-width for the 31-day centered calendar baseline window (`-15..=+15`).
