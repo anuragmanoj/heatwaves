@@ -1,4 +1,5 @@
-use crate::HeatwaveError;
+use crate::stats::{nelder_mead, NelderMeadConfig};
+use crate::{GpdFit, HeatwaveError};
 
 /// Minimum number of threshold exceedances required for stable GPD MLE estimation.
 pub const MIN_EXCEEDANCES: usize = 10;
@@ -166,4 +167,120 @@ pub fn gpd_mom_initial(exceedances: &[f64]) -> Result<(f64, f64), HeatwaveError>
             detail: "unable to find feasible initial GPD parameters".to_string(),
         })
     }
+}
+
+/// Fit a Generalized Pareto Distribution by Maximum Likelihood directly to positive
+/// threshold `exceedances` (`y_j = x_j - threshold > 0`).
+///
+/// Uses Method-of-Moments initialization and Nelder-Mead simplex optimization in
+/// `(ln(sigma), xi)` with a fallback restart at the exponential MLE `(ln(mean), 0)`.
+/// Returns [`HeatwaveError::ConvergenceFailed`] when `k < 10`, exceedances are degenerate,
+/// or optimization fails to converge inside the valid GPD support.
+pub fn fit_gpd_exceedances(exceedances: &[f64], threshold: f64) -> Result<GpdFit, HeatwaveError> {
+    if !threshold.is_finite() {
+        return Err(HeatwaveError::InvalidParameter {
+            name: "threshold",
+            detail: format!("threshold must be finite, got {threshold}"),
+        });
+    }
+    if exceedances.len() < MIN_EXCEEDANCES {
+        return Err(HeatwaveError::ConvergenceFailed {
+            detail: format!(
+                "GPD MLE requires at least {MIN_EXCEEDANCES} exceedances, got {}",
+                exceedances.len()
+            ),
+        });
+    }
+
+    let (sigma0, xi0) = gpd_mom_initial(exceedances)?;
+    let mut mean_y = 0.0;
+    for (idx, &y) in exceedances.iter().enumerate() {
+        mean_y += (y - mean_y) / (idx + 1) as f64;
+    }
+    let exp_ll = gpd_log_likelihood(exceedances, mean_y, 0.0).ok_or_else(|| {
+        HeatwaveError::ConvergenceFailed {
+            detail: "exponential baseline log-likelihood is non-finite".to_string(),
+        }
+    })?;
+
+    let cfg = NelderMeadConfig::default();
+    let steps = [0.1, 0.1];
+    let objective = |p: &[f64]| -> f64 {
+        let log_sigma = p[0];
+        let xi = p[1];
+        if !log_sigma.is_finite() || !xi.is_finite() || log_sigma.abs() > 300.0 {
+            return f64::INFINITY;
+        }
+        let sigma = log_sigma.exp();
+        match gpd_log_likelihood(exceedances, sigma, xi) {
+            Some(ll) if ll.is_finite() => -ll,
+            _ => f64::INFINITY,
+        }
+    };
+
+    let primary = nelder_mead(&[sigma0.ln(), xi0], &steps, cfg, objective).ok();
+    let need_fallback = match &primary {
+        Some(res) => !res.converged || (-res.value) < exp_ll - 1e-9,
+        None => true,
+    };
+
+    let best = if need_fallback {
+        let fallback = nelder_mead(&[mean_y.ln(), 0.0], &steps, cfg, objective).ok();
+        match (primary, fallback) {
+            (Some(a), Some(b)) => match (a.converged, b.converged) {
+                (true, true) => {
+                    if b.value < a.value {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                (true, false) => a,
+                (false, true) => b,
+                (false, false) => {
+                    return Err(HeatwaveError::ConvergenceFailed {
+                        detail: "Nelder-Mead did not converge within iteration budget".to_string(),
+                    });
+                }
+            },
+            (Some(a), None) if a.converged => a,
+            (None, Some(b)) if b.converged => b,
+            _ => {
+                return Err(HeatwaveError::ConvergenceFailed {
+                    detail: "Nelder-Mead failed to find a converged GPD solution".to_string(),
+                });
+            }
+        }
+    } else {
+        primary.expect("primary result present when fallback not needed")
+    };
+
+    let mut sigma = best.params[0].exp();
+    let mut xi = best.params[1];
+    let mut ll = gpd_log_likelihood(exceedances, sigma, xi).ok_or_else(|| {
+        HeatwaveError::ConvergenceFailed {
+            detail: "fitted GPD parameters violate support condition 1 + xi * y / sigma > 0"
+                .to_string(),
+        }
+    })?;
+
+    if xi.abs() < 1e-6 && exp_ll >= ll {
+        xi = 0.0;
+        sigma = mean_y;
+        ll = exp_ll;
+    }
+
+    Ok(GpdFit {
+        xi,
+        sigma,
+        threshold,
+        n_exceedances: exceedances.len(),
+        log_likelihood: ll,
+    })
+}
+
+/// Extract exceedances above `threshold` and fit a Peaks-Over-Threshold GPD MLE.
+pub fn fit_pot_gpd(values: &[f64], threshold: f64) -> Result<GpdFit, HeatwaveError> {
+    let exceedances = extract_exceedances(values, threshold)?;
+    fit_gpd_exceedances(&exceedances, threshold)
 }
