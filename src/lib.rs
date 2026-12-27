@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod io;
+pub mod stats;
 
 use std::fmt;
 
