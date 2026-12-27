@@ -122,6 +122,17 @@ pub fn mann_kendall(values: &[f64]) -> Result<MannKendallSummary, HeatwaveError>
     })
 }
 
+fn reserve_slopes(n_pairs: usize) -> Result<Vec<f64>, HeatwaveError> {
+    let mut slopes = Vec::new();
+    slopes
+        .try_reserve_exact(n_pairs)
+        .map_err(|_| HeatwaveError::InvalidParameter {
+            name: "values",
+            detail: format!("unable to allocate buffer for {n_pairs} pairwise slopes"),
+        })?;
+    Ok(slopes)
+}
+
 /// Compute the exact Theil-Sen median pairwise slope and Hodges-Lehmann intercept
 /// `median(x_i - slope * t_i)` in `O(N^2)` expected time via quickselect.
 ///
@@ -174,7 +185,7 @@ pub fn theil_sen_indexed(times: &[f64], values: &[f64]) -> Result<(f64, f64), He
                 name: "values",
                 detail: "series too large to form pairwise slopes".to_string(),
             })?;
-    let mut slopes = Vec::with_capacity(n_pairs);
+    let mut slopes = reserve_slopes(n_pairs)?;
 
     for i in 0..n {
         let ti = times[i];
@@ -326,4 +337,17 @@ pub fn annual_maxima(series: &DailySeries) -> Result<(Vec<i32>, Vec<f64>), Heatw
         maxima.push(m);
     }
     Ok((years, maxima))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_slopes_fails_cleanly_on_capacity_overflow() {
+        assert!(matches!(
+            reserve_slopes(usize::MAX / 4),
+            Err(HeatwaveError::InvalidParameter { name: "values", .. })
+        ));
+    }
 }
