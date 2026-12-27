@@ -1,8 +1,11 @@
 use crate::stats::quantile_type7;
-use crate::{BaselineWindow, DailySeries, HeatwaveError};
+use crate::{BaselineWindow, DailySeries, HeatwaveError, HeatwaveEvent};
 
 /// Minimum number of daily observations required for EHF (`30` warmup days + `3` event days).
 pub const MIN_EHF_DAYS: usize = 33;
+
+/// Minimum consecutive positive-EHF calendar days constituting a heatwave event.
+pub const MIN_HEATWAVE_DURATION: usize = 3;
 
 /// Safety cap on contiguous calendar expansion for gapped input series (~13,600 years).
 const MAX_CALENDAR_SPAN: i64 = 5_000_000;
@@ -192,4 +195,100 @@ pub fn compute_ehf_series(
         ehi_accl,
         ehf,
     })
+}
+
+/// Detect contiguous heatwave events (`>= 3` consecutive calendar days with `ehf > 0.0`).
+///
+/// If `daily_hwmi` is provided, each event's `hwmi` field accumulates the finite daily
+/// magnitude values across `[start_idx, end_idx]`; otherwise `hwmi` is set to `0.0`.
+pub fn detect_ehf_events(
+    dates: &[i32],
+    ehf: &[f64],
+    daily_hwmi: Option<&[f64]>,
+) -> Result<Vec<HeatwaveEvent>, HeatwaveError> {
+    if dates.len() != ehf.len() {
+        return Err(HeatwaveError::LengthMismatch {
+            dates: dates.len(),
+            t_max: ehf.len(),
+            t_min: ehf.len(),
+        });
+    }
+    if let Some(hwmi) = daily_hwmi {
+        if hwmi.len() != dates.len() {
+            return Err(HeatwaveError::LengthMismatch {
+                dates: dates.len(),
+                t_max: ehf.len(),
+                t_min: hwmi.len(),
+            });
+        }
+    }
+    for i in 1..dates.len() {
+        if dates[i] <= dates[i - 1] {
+            return Err(HeatwaveError::NonMonotonicDates {
+                index: i,
+                prev: dates[i - 1],
+                curr: dates[i],
+            });
+        }
+    }
+
+    let mut events = Vec::new();
+    let mut run_start: Option<usize> = None;
+
+    let flush_run = |start: usize, end: usize, events: &mut Vec<HeatwaveEvent>| {
+        let duration = end - start + 1;
+        if duration < MIN_HEATWAVE_DURATION {
+            return;
+        }
+        let mut peak_ehf = f64::NEG_INFINITY;
+        let mut cumulative_ehf = 0.0;
+        let mut hwmi_sum = 0.0;
+        for idx in start..=end {
+            let v = ehf[idx];
+            if v > peak_ehf {
+                peak_ehf = v;
+            }
+            cumulative_ehf += v;
+            if let Some(hwmi) = daily_hwmi {
+                let m = hwmi[idx];
+                if m.is_finite() {
+                    hwmi_sum += m;
+                }
+            }
+        }
+        events.push(HeatwaveEvent {
+            start_idx: start,
+            end_idx: end,
+            duration,
+            peak_ehf,
+            cumulative_ehf,
+            hwmi: hwmi_sum,
+        });
+    };
+
+    for i in 0..ehf.len() {
+        let active = ehf[i].is_finite() && ehf[i] > 0.0;
+        if !active {
+            if let Some(start) = run_start.take() {
+                flush_run(start, i - 1, &mut events);
+            }
+            continue;
+        }
+
+        match run_start {
+            None => run_start = Some(i),
+            Some(start) => {
+                if i64::from(dates[i]) - i64::from(dates[i - 1]) != 1 {
+                    flush_run(start, i - 1, &mut events);
+                    run_start = Some(i);
+                }
+            }
+        }
+    }
+
+    if let Some(start) = run_start {
+        flush_run(start, ehf.len() - 1, &mut events);
+    }
+
+    Ok(events)
 }
