@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod ehf;
 pub mod io;
 pub mod stats;
 
