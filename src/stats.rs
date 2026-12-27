@@ -1,3 +1,5 @@
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+
 use crate::io::calendar_day_366;
 use crate::{BaselineWindow, HeatwaveError};
 
@@ -181,4 +183,59 @@ pub fn calendar_window_quantiles(
     }
 
     Ok(out)
+}
+
+/// Complementary error function `erfc(x) = (2 / sqrt(pi)) * integral_x^inf exp(-t^2) dt`.
+///
+/// Uses Kummer's positive-term series for `|x| <= 1.5` (zero cancellation) and Laplace's
+/// continued fraction via modified Lentz's method for `|x| > 1.5`.
+pub fn erfc(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 1.0;
+    }
+    if x < 0.0 {
+        return 2.0 - erfc(-x);
+    }
+    if x >= 27.5 {
+        return 0.0;
+    }
+
+    if x <= 1.5 {
+        let x2 = x * x;
+        let two_x2 = 2.0 * x2;
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for k in 1..=200 {
+            term *= two_x2 / (2 * k + 1) as f64;
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        let erf_val = FRAC_2_SQRT_PI * (-x2).exp() * x * sum;
+        return (1.0 - erf_val).max(0.0);
+    }
+
+    let mut f = x;
+    let mut c = x;
+    let mut d = 0.0;
+    for k in 1..=300 {
+        let a = 0.5 * k as f64;
+        d = 1.0 / (x + a * d);
+        c = x + a / c;
+        let delta = c * d;
+        f *= delta;
+        if (delta - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    (0.5 * FRAC_2_SQRT_PI) * (-x * x).exp() / f
+}
+
+/// Standard normal cumulative distribution function `Phi(x)`.
+pub fn normal_cdf(x: f64) -> f64 {
+    0.5 * erfc(-x * FRAC_1_SQRT_2)
 }
