@@ -103,7 +103,7 @@ fn gregorian_date_conversion_and_leap_years() {
         assert_eq!(date_to_days(y, m, day).unwrap(), d);
     }
 
-    // Invalid dates rejected.
+    // Invalid dates rejected (including surrounding whitespace and -0000).
     for bad in [
         "1900-02-29",
         "2023-02-29",
@@ -113,12 +113,45 @@ fn gregorian_date_conversion_and_leap_years() {
         "2024-1-01",
         "2024-01-01x",
         "abcd-01-01",
+        " 2024-01-01",
+        "2024-01-01 ",
+        "-0000-01-01",
     ] {
         assert!(
             matches!(parse_iso_date(bad), Err(HeatwaveError::InvalidDate { .. })),
             "expected invalid date for {bad}"
         );
     }
+
+    // Negative years round-trip cleanly.
+    let neg_day = date_to_days(-1, 6, 15).unwrap();
+    assert_eq!(format_iso_date(neg_day), "-0001-06-15");
+    assert_eq!(parse_iso_date("-0001-06-15").unwrap(), neg_day);
+
+    // Out-of-range year 10000 is rejected before CSV write.
+    let y9999_end = date_to_days(9999, 12, 31).unwrap();
+    let y10000_series = DailySeries::new(vec![y9999_end + 1], vec![30.0], vec![20.0]).unwrap();
+    let mut buf = Vec::new();
+    assert!(matches!(
+        write_daily_csv(&mut buf, &y10000_series),
+        Err(HeatwaveError::InvalidDate { .. })
+    ));
+}
+
+#[test]
+fn csv_supports_signed_years_and_multiline_quoted_fields() {
+    let raw = "date,t_max,t_min,notes\n\
+               -0001-06-15,31.5,18.0,\"station A\nline 2 with \"\"quote\"\"\"\n\
+               2024-07-01,35.0,21.0,\"single line\"\n";
+    let series = read_daily_csv(Cursor::new(raw)).expect("parse multiline CSV");
+    assert_eq!(series.len(), 2);
+    assert_eq!(format_iso_date(series.dates[0]), "-0001-06-15");
+    assert_eq!(format_iso_date(series.dates[1]), "2024-07-01");
+
+    let mut out = Vec::new();
+    write_daily_csv(&mut out, &series).expect("write signed year CSV");
+    let reparsed = read_daily_csv(Cursor::new(out)).expect("reparse signed year CSV");
+    assert_eq!(reparsed.dates, series.dates);
 }
 
 #[test]

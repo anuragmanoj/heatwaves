@@ -81,10 +81,13 @@ pub fn calendar_day_366(days: i32) -> usize {
     MONTH_OFFSET_LEAP[usize::from(month - 1)] + usize::from(day - 1)
 }
 
-/// Parse a strict ISO-8601 `YYYY-MM-DD` date string (year `0000..=9999`) to day index.
+/// Parse a strict ISO-8601 `YYYY-MM-DD` (or `-YYYY-MM-DD` for years `-9999..=-1`) date string.
 pub fn parse_iso_date(raw: &str) -> Result<i32, HeatwaveError> {
-    let s = raw.trim();
-    let bytes = s.as_bytes();
+    let (neg, body) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let bytes = body.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return Err(HeatwaveError::InvalidDate {
             raw: raw.to_string(),
@@ -99,17 +102,23 @@ pub fn parse_iso_date(raw: &str) -> Result<i32, HeatwaveError> {
         });
     }
 
-    let year = s[0..4]
+    let abs_year = body[0..4]
         .parse::<i32>()
         .map_err(|_| HeatwaveError::InvalidDate {
             raw: raw.to_string(),
         })?;
-    let month = s[5..7]
+    if neg && abs_year == 0 {
+        return Err(HeatwaveError::InvalidDate {
+            raw: raw.to_string(),
+        });
+    }
+    let year = if neg { -abs_year } else { abs_year };
+    let month = body[5..7]
         .parse::<u8>()
         .map_err(|_| HeatwaveError::InvalidDate {
             raw: raw.to_string(),
         })?;
-    let day = s[8..10]
+    let day = body[8..10]
         .parse::<u8>()
         .map_err(|_| HeatwaveError::InvalidDate {
             raw: raw.to_string(),
@@ -130,10 +139,10 @@ pub fn format_iso_date(days: i32) -> String {
     }
 }
 
-/// Parse a single CSV line (without trailing line terminator) into fields.
-fn parse_csv_line(line: &str, line_num: usize) -> Result<Vec<String>, HeatwaveError> {
+/// Parse a complete RFC-4180 CSV record (which may span multiple lines inside quoted fields).
+fn parse_csv_record(record: &str, line_num: usize) -> Result<Vec<String>, HeatwaveError> {
     let mut fields = Vec::new();
-    let mut chars = line.chars().peekable();
+    let mut chars = record.chars().peekable();
 
     loop {
         let mut field = String::new();
@@ -200,6 +209,73 @@ fn parse_csv_line(line: &str, line_num: usize) -> Result<Vec<String>, HeatwaveEr
     Ok(fields)
 }
 
+/// Read the next non-empty logical CSV record, joining continuation lines inside quoted fields.
+fn read_next_record<R: BufRead>(
+    reader: &mut R,
+    line_buf: &mut String,
+    line_num: &mut usize,
+    strip_bom: bool,
+) -> Result<Option<(usize, String)>, HeatwaveError> {
+    loop {
+        line_buf.clear();
+        let bytes = reader.read_line(line_buf)?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        *line_num += 1;
+        let start_line = *line_num;
+        let mut first = line_buf.trim_end_matches(['\r', '\n']);
+        if strip_bom {
+            first = first.trim_start_matches('\u{feff}');
+        }
+        if first.trim().is_empty() {
+            continue;
+        }
+
+        let mut record = first.to_string();
+        let mut in_quotes = false;
+        let mut at_field_start = true;
+        let update_quote_state = |chunk: &str, in_quotes: &mut bool, at_field_start: &mut bool| {
+            let mut chars = chunk.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if *in_quotes {
+                    if ch == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                        } else {
+                            *in_quotes = false;
+                        }
+                    }
+                } else if ch == '"' && *at_field_start {
+                    *in_quotes = true;
+                    *at_field_start = false;
+                } else {
+                    *at_field_start = ch == ',';
+                }
+            }
+        };
+
+        update_quote_state(&record, &mut in_quotes, &mut at_field_start);
+        while in_quotes {
+            line_buf.clear();
+            let more = reader.read_line(line_buf)?;
+            if more == 0 {
+                return Err(HeatwaveError::CsvParseError {
+                    line: start_line,
+                    detail: "unclosed quoted field".to_string(),
+                });
+            }
+            *line_num += 1;
+            let cont = line_buf.trim_end_matches(['\r', '\n']);
+            record.push('\n');
+            record.push_str(cont);
+            update_quote_state(cont, &mut in_quotes, &mut at_field_start);
+        }
+
+        return Ok(Some((start_line, record)));
+    }
+}
+
 fn parse_temp_field(raw: &str, line_num: usize, col: &str) -> Result<f64, HeatwaveError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -230,26 +306,18 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
     let mut line_buf = String::new();
     let mut line_num = 0usize;
 
-    // Locate first non-empty line as header.
-    let header_line = loop {
-        line_buf.clear();
-        let bytes = reader.read_line(&mut line_buf)?;
-        if bytes == 0 {
-            return Err(HeatwaveError::CsvParseError {
-                line: 1,
-                detail: "empty CSV input".to_string(),
-            });
-        }
-        line_num += 1;
-        let trimmed = line_buf
-            .trim_end_matches(['\r', '\n'])
-            .trim_start_matches('\u{feff}');
-        if !trimmed.trim().is_empty() {
-            break trimmed.to_string();
-        }
-    };
+    let (header_line_num, header_record) =
+        match read_next_record(&mut reader, &mut line_buf, &mut line_num, true)? {
+            Some(rec) => rec,
+            None => {
+                return Err(HeatwaveError::CsvParseError {
+                    line: 1,
+                    detail: "empty CSV input".to_string(),
+                });
+            }
+        };
 
-    let headers = parse_csv_line(&header_line, line_num)?;
+    let headers = parse_csv_record(&header_record, header_line_num)?;
     let expected_cols = headers.len();
     let mut date_col = None;
     let mut tmax_col = None;
@@ -266,7 +334,7 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
         if let Some((slot, name)) = target {
             if slot.replace(idx).is_some() {
                 return Err(HeatwaveError::CsvParseError {
-                    line: line_num,
+                    line: header_line_num,
                     detail: format!("duplicate '{name}' column"),
                 });
             }
@@ -277,7 +345,7 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
         (Some(d), Some(hi), Some(lo)) => (d, hi, lo),
         _ => {
             return Err(HeatwaveError::CsvParseError {
-                line: line_num,
+                line: header_line_num,
                 detail: "header must contain 'date', 't_max', and 't_min' columns".to_string(),
             });
         }
@@ -287,32 +355,24 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
     let mut t_max = Vec::new();
     let mut t_min = Vec::new();
 
-    loop {
-        line_buf.clear();
-        let bytes = reader.read_line(&mut line_buf)?;
-        if bytes == 0 {
-            break;
-        }
-        line_num += 1;
-        let trimmed = line_buf.trim_end_matches(['\r', '\n']);
-        if trimmed.trim().is_empty() {
-            continue;
-        }
-
-        let fields = parse_csv_line(trimmed, line_num)?;
+    while let Some((rec_line, record)) =
+        read_next_record(&mut reader, &mut line_buf, &mut line_num, false)?
+    {
+        let fields = parse_csv_record(&record, rec_line)?;
         if fields.len() != expected_cols {
             return Err(HeatwaveError::CsvParseError {
-                line: line_num,
+                line: rec_line,
                 detail: format!("expected {expected_cols} columns, found {}", fields.len()),
             });
         }
 
-        let day = parse_iso_date(&fields[date_idx]).map_err(|_| HeatwaveError::CsvParseError {
-            line: line_num,
-            detail: format!("invalid ISO date '{}'", fields[date_idx].trim()),
-        })?;
-        let hi = parse_temp_field(&fields[tmax_idx], line_num, "t_max")?;
-        let lo = parse_temp_field(&fields[tmin_idx], line_num, "t_min")?;
+        let day =
+            parse_iso_date(fields[date_idx].trim()).map_err(|_| HeatwaveError::CsvParseError {
+                line: rec_line,
+                detail: format!("invalid ISO date '{}'", fields[date_idx].trim()),
+            })?;
+        let hi = parse_temp_field(&fields[tmax_idx], rec_line, "t_max")?;
+        let lo = parse_temp_field(&fields[tmin_idx], rec_line, "t_min")?;
 
         dates.push(day);
         t_max.push(hi);
@@ -344,6 +404,14 @@ pub fn write_daily_csv<W: Write>(
     series: &DailySeries,
 ) -> Result<(), HeatwaveError> {
     series.validate()?;
+    for &day in &series.dates {
+        let (year, _, _) = days_to_date(day);
+        if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
+            return Err(HeatwaveError::InvalidDate {
+                raw: format_iso_date(day),
+            });
+        }
+    }
     writeln!(writer, "date,t_max,t_min")?;
     for i in 0..series.len() {
         writeln!(
