@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs::File;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use heatwaves::ehf::detect_heatwaves;
 use heatwaves::evt::fit_pot_gpd;
 use heatwaves::io::{
-    date_to_days, days_to_date, format_analysis_json, parse_iso_date, read_daily_csv_path,
-    AnalysisReport,
+    date_to_days, days_to_date, format_analysis_json, is_leap_year, parse_iso_date,
+    read_daily_csv_path, AnalysisReport,
 };
 use heatwaves::stats::quantile_type7;
 use heatwaves::trend::{annual_maxima, mann_kendall_theil_sen_xy, MIN_TREND_POINTS};
@@ -32,18 +33,23 @@ OPTIONS:
     -h, --help                    Print help
     -V, --version                 Print version";
 
+enum OutputTarget {
+    Stdout,
+    File(PathBuf),
+}
+
 struct AnalyzeArgs {
     input: PathBuf,
-    out: String,
+    out: OutputTarget,
     baseline_start: Option<i32>,
     baseline_end: Option<i32>,
     window_half_width: usize,
     gpd_quantile: f64,
 }
 
-fn parse_analyze_args(args: &[String]) -> Result<AnalyzeArgs, String> {
+fn parse_analyze_args(args: &[OsString]) -> Result<AnalyzeArgs, String> {
     let mut input: Option<PathBuf> = None;
-    let mut out: Option<String> = None;
+    let mut out: Option<OutputTarget> = None;
     let mut baseline_start: Option<i32> = None;
     let mut baseline_end: Option<i32> = None;
     let mut window_half_width = DEFAULT_WINDOW_HALF_WIDTH;
@@ -51,12 +57,19 @@ fn parse_analyze_args(args: &[String]) -> Result<AnalyzeArgs, String> {
 
     let mut i = 0;
     while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<&str, String> {
+        let flag = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 flag argument".to_string())?;
+        let next_os = |idx: &mut usize, name: &str| -> Result<&OsStr, String> {
             *idx += 1;
             args.get(*idx)
-                .map(String::as_str)
+                .map(OsString::as_os_str)
                 .ok_or_else(|| format!("missing value for {name}"))
+        };
+        let next_str = |idx: &mut usize, name: &str| -> Result<&str, String> {
+            next_os(idx, name)?
+                .to_str()
+                .ok_or_else(|| format!("non-UTF-8 value for {name}"))
         };
 
         match flag {
@@ -64,34 +77,39 @@ fn parse_analyze_args(args: &[String]) -> Result<AnalyzeArgs, String> {
                 if input.is_some() {
                     return Err("duplicate --input argument".to_string());
                 }
-                input = Some(PathBuf::from(next_val(&mut i, "--input")?));
+                input = Some(PathBuf::from(next_os(&mut i, "--input")?));
             }
             "--out" => {
                 if out.is_some() {
                     return Err("duplicate --out argument".to_string());
                 }
-                out = Some(next_val(&mut i, "--out")?.to_string());
+                let raw = next_os(&mut i, "--out")?;
+                out = Some(if raw == OsStr::new("-") {
+                    OutputTarget::Stdout
+                } else {
+                    OutputTarget::File(PathBuf::from(raw))
+                });
             }
             "--baseline-start" => {
-                let raw = next_val(&mut i, "--baseline-start")?;
+                let raw = next_str(&mut i, "--baseline-start")?;
                 let day = parse_iso_date(raw)
                     .map_err(|e| format!("invalid --baseline-start '{raw}': {e}"))?;
                 baseline_start = Some(day);
             }
             "--baseline-end" => {
-                let raw = next_val(&mut i, "--baseline-end")?;
+                let raw = next_str(&mut i, "--baseline-end")?;
                 let day = parse_iso_date(raw)
                     .map_err(|e| format!("invalid --baseline-end '{raw}': {e}"))?;
                 baseline_end = Some(day);
             }
             "--window-half-width" => {
-                let raw = next_val(&mut i, "--window-half-width")?;
+                let raw = next_str(&mut i, "--window-half-width")?;
                 window_half_width = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --window-half-width '{raw}'"))?;
             }
             "--gpd-quantile" => {
-                let raw = next_val(&mut i, "--gpd-quantile")?;
+                let raw = next_str(&mut i, "--gpd-quantile")?;
                 gpd_quantile = raw
                     .parse::<f64>()
                     .map_err(|_| format!("invalid --gpd-quantile '{raw}'"))?;
@@ -119,7 +137,53 @@ fn parse_analyze_args(args: &[String]) -> Result<AnalyzeArgs, String> {
     })
 }
 
+fn default_thirty_year_end(start_day: i32, last_day: i32) -> i32 {
+    let (start_year, month, day) = days_to_date(start_day);
+    let target_year = start_year.saturating_add(30);
+    if target_year > 9999 {
+        return last_day;
+    }
+    let anniv_minus_one = if month == 2 && day == 29 && !is_leap_year(target_year) {
+        date_to_days(target_year, 2, 28).unwrap_or(last_day)
+    } else {
+        date_to_days(target_year, month, day)
+            .map(|d| d - 1)
+            .unwrap_or(last_day)
+    };
+    anniv_minus_one.min(last_day)
+}
+
+fn same_file_identity(input: &Path, output: &Path) -> bool {
+    if input == output {
+        return true;
+    }
+    if let (Ok(cin), Ok(cout)) = (fs::canonicalize(input), fs::canonicalize(output)) {
+        if cin == cout {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(min), Ok(mout)) = (fs::metadata(input), fs::metadata(output)) {
+            if min.dev() == mout.dev() && min.ino() == mout.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn run_analyze(cfg: AnalyzeArgs) -> Result<(), HeatwaveError> {
+    if let OutputTarget::File(ref out_path) = cfg.out {
+        if same_file_identity(&cfg.input, out_path) {
+            return Err(HeatwaveError::InvalidParameter {
+                name: "out",
+                detail: "output path must not alias input CSV file".to_string(),
+            });
+        }
+    }
+
     let series = read_daily_csv_path(&cfg.input)?;
     if series.is_empty() {
         return Err(HeatwaveError::InsufficientData {
@@ -131,15 +195,9 @@ fn run_analyze(cfg: AnalyzeArgs) -> Result<(), HeatwaveError> {
     let first_day = series.dates[0];
     let last_day = series.dates[series.len() - 1];
     let start_day = cfg.baseline_start.unwrap_or(first_day);
-    let end_day = match cfg.baseline_end {
-        Some(end) => end,
-        None => {
-            let (start_year, _, _) = days_to_date(start_day);
-            let target_year = start_year.saturating_add(29).min(9999);
-            let thirty_year_end = date_to_days(target_year, 12, 31).unwrap_or(last_day);
-            thirty_year_end.min(last_day)
-        }
-    };
+    let end_day = cfg
+        .baseline_end
+        .unwrap_or_else(|| default_thirty_year_end(start_day, last_day));
     let baseline = BaselineWindow::new(start_day, end_day, cfg.window_half_width)?;
 
     let (ehf_series, hwmi_series, events) = detect_heatwaves(&series, baseline)?;
@@ -202,37 +260,46 @@ fn run_analyze(cfg: AnalyzeArgs) -> Result<(), HeatwaveError> {
     };
 
     let json = format_analysis_json(&report)?;
-    if cfg.out == "-" {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(json.as_bytes())?;
-        stdout.flush()?;
-    } else {
-        let file = File::create(&cfg.out)?;
-        let mut writer = BufWriter::new(file);
-        writer.write_all(json.as_bytes())?;
-        writer.flush()?;
+    match cfg.out {
+        OutputTarget::Stdout => {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(json.as_bytes())?;
+            stdout.flush()?;
+        }
+        OutputTarget::File(out_path) => {
+            let file = File::create(&out_path)?;
+            let mut writer = BufWriter::new(file);
+            writer.write_all(json.as_bytes())?;
+            writer.flush()?;
+        }
     }
 
     Ok(())
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    if args.is_empty() || args[0] == OsStr::new("-h") || args[0] == OsStr::new("--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if matches!(args[0].as_str(), "-V" | "--version") {
+    if args[0] == OsStr::new("-V") || args[0] == OsStr::new("--version") {
         println!("heatwaves {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
-    if args[0] != "analyze" {
-        eprintln!("error: unknown subcommand '{}'\n\n{USAGE}", args[0]);
+    if args[0] != OsStr::new("analyze") {
+        eprintln!(
+            "error: unknown subcommand '{}'\n\n{USAGE}",
+            args[0].to_string_lossy()
+        );
         return ExitCode::from(2);
     }
 
-    if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+    if args[1..]
+        .iter()
+        .any(|a| a == OsStr::new("-h") || a == OsStr::new("--help"))
+    {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
