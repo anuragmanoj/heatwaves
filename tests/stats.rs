@@ -44,6 +44,9 @@ fn quantile_type7_matches_linear_interpolation() {
         quantile_type7_sorted(&[1.0, 2.0], 1.01),
         Err(HeatwaveError::InvalidParameter { name: "p", .. })
     ));
+
+    // Overflow-safe interpolation across extreme opposite-sign endpoints.
+    assert_eq!(quantile_type7(&[-f64::MAX, f64::MAX], 0.5).unwrap(), 0.0);
 }
 
 #[test]
@@ -53,6 +56,9 @@ fn median_in_place_handles_odd_even_and_errors() {
 
     let mut even = [8.0, 2.0, 6.0, 4.0];
     assert!((median_in_place(&mut even).unwrap() - 5.0).abs() < 1e-12);
+
+    let mut extreme = [f64::MAX, f64::MAX];
+    assert_eq!(median_in_place(&mut extreme).unwrap(), f64::MAX);
 
     let mut single = [-3.25];
     assert!((median_in_place(&mut single).unwrap() + 3.25).abs() < 1e-12);
@@ -184,6 +190,14 @@ fn nelder_mead_minimizes_rosenbrock_and_enforces_constraints() {
     ));
     assert!(matches!(
         nelder_mead(&[0.0], &[0.0], cfg, |_| 0.0),
+        Err(HeatwaveError::InvalidParameter { name: "steps", .. })
+    ));
+    assert!(matches!(
+        nelder_mead(&[f64::MAX], &[f64::MAX], cfg, |_| 0.0),
+        Err(HeatwaveError::InvalidParameter { name: "steps", .. })
+    ));
+    assert!(matches!(
+        nelder_mead(&[1e20], &[1.0], cfg, |_| 0.0),
         Err(HeatwaveError::InvalidParameter { name: "steps", .. })
     ));
 }

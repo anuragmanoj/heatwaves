@@ -48,7 +48,17 @@ pub fn quantile_type7_sorted(sorted: &[f64], p: f64) -> Result<f64, HeatwaveErro
             field: "sorted",
         });
     }
-    Ok(v_lo + frac * (v_hi - v_lo))
+    if frac == 0.0 || v_lo == v_hi {
+        return Ok(v_lo);
+    }
+    if frac == 1.0 {
+        return Ok(v_hi);
+    }
+    if (v_lo < 0.0) != (v_hi < 0.0) {
+        Ok((1.0 - frac) * v_lo + frac * v_hi)
+    } else {
+        Ok(v_lo + frac * (v_hi - v_lo))
+    }
 }
 
 /// Compute a Hyndman-Fan Type-7 quantile from an unsorted slice, ignoring `NaN` values
@@ -112,7 +122,7 @@ pub fn median_in_place(values: &mut [f64]) -> Result<f64, HeatwaveError> {
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
-        Ok(0.5 * (lower + upper))
+        Ok(lower.midpoint(upper))
     }
 }
 
@@ -315,6 +325,13 @@ fn validate_nelder_mead_inputs(
             return Err(HeatwaveError::InvalidParameter {
                 name: "steps",
                 detail: format!("step[{i}] must be finite and non-zero, got {s}"),
+            });
+        }
+        let shifted = initial[i] + s;
+        if !shifted.is_finite() || shifted == initial[i] {
+            return Err(HeatwaveError::InvalidParameter {
+                name: "steps",
+                detail: format!("initial[{i}] + step[{i}] overflows or rounds away"),
             });
         }
     }
