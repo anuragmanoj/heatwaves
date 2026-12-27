@@ -8,8 +8,8 @@ fn xorshift64(state: &mut u64) -> f64 {
     x ^= x >> 27;
     *state = x;
     let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-    // Uniform in (0, 1) strictly bounded away from 0 and 1.
-    ((v >> 11) as f64 + 0.5) / ((1_u64 << 53) as f64)
+    // Uniform in (0, 1) strictly bounded away from 0 and 1 (52 integer bits + exact 0.5).
+    ((v >> 12) as f64 + 0.5) / ((1_u64 << 52) as f64)
 }
 
 fn sample_gpd(n: usize, sigma: f64, xi: f64, seed: u64) -> Vec<f64> {
@@ -44,6 +44,10 @@ fn gpd_log_likelihood_is_smooth_near_zero_and_enforces_support() {
     assert!(gpd_log_likelihood(&exc, 2.0, -0.40).is_none());
     assert!(gpd_log_likelihood(&exc, 0.0, 0.1).is_none());
     assert!(gpd_log_likelihood(&exc, 2.0, -1.0).is_none());
+
+    // Extreme exceedance at xi = 0 must not overflow z * z.
+    let extreme_ll = gpd_log_likelihood(&[1e200], 1.0, 0.0).expect("finite exponential ll");
+    assert_eq!(extreme_ll, -1e200);
 }
 
 #[test]

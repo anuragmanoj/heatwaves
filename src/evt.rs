@@ -83,11 +83,18 @@ pub fn gpd_log_likelihood(exceedances: &[f64], sigma: f64, xi: f64) -> Option<f6
     }
 
     let k = exceedances.len() as f64;
-    let ll = if xi.abs() < XI_EXP_EPS && (xi * max_z).abs() < 1e-4 {
+    let ll = if xi == 0.0 {
+        let mut sum_z = 0.0;
+        for &y in exceedances {
+            sum_z += y / sigma;
+        }
+        -k * sigma.ln() - sum_z
+    } else if xi.abs() < XI_EXP_EPS && (xi * max_z).abs() < 1e-4 {
         let mut sum_term = 0.0;
         for &y in exceedances {
             let z = y / sigma;
-            sum_term += z + xi * (z - 0.5 * z * z);
+            let xz = xi * z;
+            sum_term += z + xz - 0.5 * (xz * z);
         }
         -k * sigma.ln() - sum_term
     } else {
@@ -268,6 +275,14 @@ pub fn fit_gpd_exceedances(exceedances: &[f64], threshold: f64) -> Result<GpdFit
         xi = 0.0;
         sigma = mean_y;
         ll = exp_ll;
+    }
+
+    if ll < exp_ll - 1e-9 {
+        return Err(HeatwaveError::ConvergenceFailed {
+            detail: format!(
+                "fitted log-likelihood ({ll}) is strictly below exponential baseline ({exp_ll})"
+            ),
+        });
     }
 
     Ok(GpdFit {
