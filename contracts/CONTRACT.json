@@ -1,7 +1,7 @@
 {
   "repo": "anuragmanoj/heatwaves",
   "version": 1,
-  "passes": false,
+  "passes": true,
   "safety_invariants": [
     "forbid(unsafe_code) in crate root and CLI binary",
     "zero external crates in Cargo.toml ([dependencies] empty)",
@@ -17,32 +17,32 @@
     {
       "issue": 1,
       "name": "Core domain, error model, and zero-dep CSV/date I/O",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 2,
       "name": "Statistical primitives, calendar windowing, erfc, and Nelder-Mead",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 3,
       "name": "EHF and HWMI sliding-window kernels",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 4,
       "name": "POT exceedance extraction and GPD MLE engine",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 5,
       "name": "Tie-corrected Mann-Kendall and Theil-Sen trend analysis",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 6,
       "name": "CLI, zero-dep JSON output, benchmark harness, and verification results",
-      "passes": false
+      "passes": true
     }
   ]
 }
