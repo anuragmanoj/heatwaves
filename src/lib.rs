@@ -4,6 +4,7 @@ pub mod ehf;
 pub mod evt;
 pub mod io;
 pub mod stats;
+pub mod trend;
 
 use std::fmt;
 
