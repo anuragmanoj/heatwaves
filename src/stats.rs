@@ -239,3 +239,274 @@ pub fn erfc(x: f64) -> f64 {
 pub fn normal_cdf(x: f64) -> f64 {
     0.5 * erfc(-x * FRAC_1_SQRT_2)
 }
+
+/// Configuration parameters for the bounded Nelder-Mead simplex optimizer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NelderMeadConfig {
+    pub max_iter: usize,
+    pub f_tol: f64,
+    pub x_tol: f64,
+    pub alpha: f64,
+    pub gamma: f64,
+    pub rho: f64,
+    pub sigma: f64,
+}
+
+impl Default for NelderMeadConfig {
+    fn default() -> Self {
+        Self {
+            max_iter: 500,
+            f_tol: 1e-12,
+            x_tol: 1e-10,
+            alpha: 1.0,
+            gamma: 2.0,
+            rho: 0.5,
+            sigma: 0.5,
+        }
+    }
+}
+
+/// Output of a Nelder-Mead optimization run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NelderMeadResult {
+    pub params: Vec<f64>,
+    pub value: f64,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+#[derive(Clone)]
+struct Vertex {
+    x: Vec<f64>,
+    val: f64,
+}
+
+fn validate_nelder_mead_inputs(
+    initial: &[f64],
+    steps: &[f64],
+    config: NelderMeadConfig,
+) -> Result<(), HeatwaveError> {
+    if initial.is_empty() {
+        return Err(HeatwaveError::InvalidParameter {
+            name: "initial",
+            detail: "parameter vector must be non-empty".to_string(),
+        });
+    }
+    if steps.len() != initial.len() {
+        return Err(HeatwaveError::InvalidParameter {
+            name: "steps",
+            detail: format!(
+                "steps length ({}) must match initial length ({})",
+                steps.len(),
+                initial.len()
+            ),
+        });
+    }
+    for (i, &v) in initial.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(HeatwaveError::NonFiniteValue {
+                index: i,
+                field: "initial",
+            });
+        }
+    }
+    for (i, &s) in steps.iter().enumerate() {
+        if !s.is_finite() || s == 0.0 {
+            return Err(HeatwaveError::InvalidParameter {
+                name: "steps",
+                detail: format!("step[{i}] must be finite and non-zero, got {s}"),
+            });
+        }
+    }
+    if config.max_iter == 0
+        || !config.f_tol.is_finite()
+        || config.f_tol < 0.0
+        || !config.x_tol.is_finite()
+        || config.x_tol < 0.0
+        || !config.alpha.is_finite()
+        || config.alpha <= 0.0
+        || !config.gamma.is_finite()
+        || config.gamma <= 1.0
+        || !config.rho.is_finite()
+        || config.rho <= 0.0
+        || config.rho >= 1.0
+        || !config.sigma.is_finite()
+        || config.sigma <= 0.0
+        || config.sigma >= 1.0
+    {
+        return Err(HeatwaveError::InvalidParameter {
+            name: "config",
+            detail: "invalid Nelder-Mead configuration parameters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Minimize `objective` starting from `initial` with per-axis initial simplex offsets `steps`.
+///
+/// Infeasible points may return `f64::INFINITY` or `f64::NAN` (mapped to `+inf`).
+pub fn nelder_mead<F>(
+    initial: &[f64],
+    steps: &[f64],
+    config: NelderMeadConfig,
+    mut objective: F,
+) -> Result<NelderMeadResult, HeatwaveError>
+where
+    F: FnMut(&[f64]) -> f64,
+{
+    validate_nelder_mead_inputs(initial, steps, config)?;
+
+    let dim = initial.len();
+    let mut eval = |p: &[f64]| -> f64 {
+        let v = objective(p);
+        if v.is_nan() {
+            f64::INFINITY
+        } else {
+            v
+        }
+    };
+
+    let mut simplex = Vec::with_capacity(dim + 1);
+    simplex.push(Vertex {
+        x: initial.to_vec(),
+        val: eval(initial),
+    });
+    for j in 0..dim {
+        let mut x = initial.to_vec();
+        x[j] += steps[j];
+        let val = eval(&x);
+        simplex.push(Vertex { x, val });
+    }
+
+    if simplex.iter().all(|v| !v.val.is_finite()) {
+        return Err(HeatwaveError::ConvergenceFailed {
+            detail: "initial simplex has no finite feasible vertices".to_string(),
+        });
+    }
+
+    let mut centroid = vec![0.0; dim];
+    let mut reflected = vec![0.0; dim];
+    let mut trial = vec![0.0; dim];
+    let mut converged = false;
+    let mut iterations = 0usize;
+
+    for iter in 0..config.max_iter {
+        simplex.sort_by(|a, b| a.val.total_cmp(&b.val));
+
+        if simplex[0].val == f64::NEG_INFINITY {
+            return Err(HeatwaveError::ConvergenceFailed {
+                detail: "objective diverged to -infinity".to_string(),
+            });
+        }
+
+        if simplex[0].val.is_finite() && simplex[dim].val.is_finite() {
+            let f_spread = (simplex[dim].val - simplex[0].val).abs();
+            let mut x_spread = 0.0_f64;
+            for v in &simplex[1..] {
+                for j in 0..dim {
+                    x_spread = x_spread.max((v.x[j] - simplex[0].x[j]).abs());
+                }
+            }
+            if f_spread <= config.f_tol && x_spread <= config.x_tol {
+                converged = true;
+                iterations = iter;
+                break;
+            }
+        }
+
+        iterations = iter + 1;
+
+        centroid.fill(0.0);
+        for v in &simplex[..dim] {
+            for (c, &xj) in centroid.iter_mut().zip(&v.x) {
+                *c += xj;
+            }
+        }
+        let inv_dim = 1.0 / dim as f64;
+        for c in &mut centroid {
+            *c *= inv_dim;
+        }
+
+        for j in 0..dim {
+            reflected[j] = centroid[j] + config.alpha * (centroid[j] - simplex[dim].x[j]);
+        }
+        let f_r = eval(&reflected);
+
+        if f_r < simplex[0].val {
+            for j in 0..dim {
+                trial[j] = centroid[j] + config.gamma * (reflected[j] - centroid[j]);
+            }
+            let f_e = eval(&trial);
+            if f_e < f_r {
+                simplex[dim].x.copy_from_slice(&trial);
+                simplex[dim].val = f_e;
+            } else {
+                simplex[dim].x.copy_from_slice(&reflected);
+                simplex[dim].val = f_r;
+            }
+        } else if f_r < simplex[dim - 1].val {
+            simplex[dim].x.copy_from_slice(&reflected);
+            simplex[dim].val = f_r;
+        } else {
+            let mut accepted = false;
+            if f_r < simplex[dim].val {
+                for j in 0..dim {
+                    trial[j] = centroid[j] + config.rho * (reflected[j] - centroid[j]);
+                }
+                let f_c = eval(&trial);
+                if f_c <= f_r {
+                    simplex[dim].x.copy_from_slice(&trial);
+                    simplex[dim].val = f_c;
+                    accepted = true;
+                }
+            } else {
+                for j in 0..dim {
+                    trial[j] = centroid[j] + config.rho * (simplex[dim].x[j] - centroid[j]);
+                }
+                let f_c = eval(&trial);
+                if f_c < simplex[dim].val {
+                    simplex[dim].x.copy_from_slice(&trial);
+                    simplex[dim].val = f_c;
+                    accepted = true;
+                }
+            }
+
+            if !accepted {
+                let best_x = simplex[0].x.clone();
+                for v in &mut simplex[1..] {
+                    for (xj, &bx) in v.x.iter_mut().zip(&best_x) {
+                        *xj = bx + config.sigma * (*xj - bx);
+                    }
+                    v.val = eval(&v.x);
+                }
+            }
+        }
+    }
+
+    simplex.sort_by(|a, b| a.val.total_cmp(&b.val));
+    if !simplex[0].val.is_finite() {
+        return Err(HeatwaveError::ConvergenceFailed {
+            detail: "optimizer ended without a finite feasible solution".to_string(),
+        });
+    }
+
+    if !converged && simplex[dim].val.is_finite() {
+        let f_spread = (simplex[dim].val - simplex[0].val).abs();
+        let mut x_spread = 0.0_f64;
+        for v in &simplex[1..] {
+            for j in 0..dim {
+                x_spread = x_spread.max((v.x[j] - simplex[0].x[j]).abs());
+            }
+        }
+        if f_spread <= config.f_tol && x_spread <= config.x_tol {
+            converged = true;
+        }
+    }
+
+    Ok(NelderMeadResult {
+        params: simplex[0].x.clone(),
+        value: simplex[0].val,
+        iterations,
+        converged,
+    })
+}
