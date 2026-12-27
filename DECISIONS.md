@@ -34,3 +34,10 @@
 - **Summary:** Compute exact Mann-Kendall `S` and tie-corrected `Var(S)` using wide integer accumulators, evaluate two-sided normal p-values with a pure-Rust Kummer/Lentz `erfc`, and compute Theil-Sen median slope via `select_nth_unstable_by` in O(N^2) time with Hodges-Lehmann intercept `median(x_i - slope * t_i)`.
 - **Rationale:** Wide accumulators prevent variance overflow, pure-Rust `erfc` matches IEEE `math.erfc` to ~1e-15 without `libm`, and running trend analysis on annual maxima keeps multi-century daily pipelines in sub-millisecond territory.
 - **Alternatives considered:** Full sort of pairwise slopes (O(N^2 log N) vs O(N^2) quickselect) and asymptotic approximations without tie correction (rejected for inaccurate p-values on rounded temperature series).
+
+## ADR-006: Zero-Dep CLI, RFC-8259 JSON Output & 50k Cross-Language Parity Harness
+- **Status:** Accepted
+- **Date:** 2026-12-27
+- **Summary:** Expose `heatwaves analyze --input <csv> --out <json>` using zero-dependency argument parsing and RFC-8259 JSON formatting, and verify end-to-end numerical parity (`<= 1e-6`) and subprocess wall-clock speedup (`< 0.25x`) against a pure-Python standard-library baseline on 50,000 daily rows in `benchmarks/bench.py`.
+- **Rationale:** Testing the compiled CLI subprocess against an independent Python implementation over identical disk CSV inputs validates I/O, calendar indexing, EHF, HWMId, POT GPD MLE, and annual-maxima trend analysis across the real user boundary without third-party dependencies.
+- **Alternatives considered:** Microbenchmarking internal functions via FFI (rejected because it omits CSV parsing and JSON serialization overhead measured at the CLI boundary).

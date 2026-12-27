@@ -1,0 +1,109 @@
+{
+  "rows": 50000,
+  "seed": 20260401,
+  "trials": 3,
+  "tol": 1e-06,
+  "baseline_start": "1890-01-01",
+  "baseline_end": "1919-12-31",
+  "release_build_seconds": 0.6092,
+  "python_median_ms": 112.395,
+  "rust_median_ms": 18.517,
+  "runtime_ratio": 0.16475,
+  "speedup_x": 6.07,
+  "parity": {
+    "max_abs_diff": 9.575748993739808e-08,
+    "worst_metric": "gpd.sigma",
+    "diffs": {
+      "ehf.t_95": 0.0,
+      "ehf.max_ehf": 0.0,
+      "ehf.sum_positive_ehf": 0.0,
+      "hwmi.t_25_ref": 0.0,
+      "hwmi.t_75_ref": 0.0,
+      "hwmi.peak_hwmi": 1.7763568394002505e-15,
+      "hwmi.total_hwmi": 2.8421709430404007e-13,
+      "hwmi.max_daily_magnitude": 0.0,
+      "gpd.threshold": 0.0,
+      "gpd.xi": 1.0311275583374524e-09,
+      "gpd.sigma": 9.575748993739808e-08,
+      "gpd.log_likelihood": 2.7284841053187847e-12,
+      "trend.s_stat": 0.0,
+      "trend.tau": 0.0,
+      "trend.p_value": 0.0,
+      "trend.sen_slope": 0.0,
+      "trend.intercept": 0.0,
+      "ehf.events.peak_ehf": 0.0,
+      "ehf.events.cumulative_ehf": 1.1368683772161603e-13,
+      "ehf.events.hwmi": 1.7763568394002505e-15
+    }
+  },
+  "metrics": {
+    "ehf": {
+      "t_95": 28.132595,
+      "event_count": 399,
+      "total_heatwave_days": 2439,
+      "max_duration": 22,
+      "max_ehf": 215.5553409564166,
+      "sum_positive_ehf": 32174.799441014577
+    },
+    "hwmi": {
+      "t_25_ref": 36.5388,
+      "t_75_ref": 41.100975000000005,
+      "event_count": 800,
+      "peak_hwmi": 15.094883471151354,
+      "total_hwmi": 377.5139270194583,
+      "max_daily_magnitude": 2.7328193241162357
+    },
+    "gpd": {
+      "threshold": 33.6151,
+      "n_exceedances": 2489,
+      "xi": -0.08689194027366963,
+      "sigma": 2.6763428683581867,
+      "log_likelihood": -4723.025164295895,
+      "quantile": 0.95
+    },
+    "trend": {
+      "series": "annual_max_t_max",
+      "n_years": 137,
+      "tau": 0.2116788321167883,
+      "s_stat": 1972.0,
+      "p_value": 0.0002447644673436075,
+      "sen_slope": 0.021855138888888813,
+      "intercept": -3.2099105555554033
+    }
+  },
+  "rust_metrics": {
+    "ehf": {
+      "t_95": 28.132595,
+      "event_count": 399,
+      "total_heatwave_days": 2439,
+      "max_duration": 22,
+      "max_ehf": 215.5553409564166,
+      "sum_positive_ehf": 32174.799441014577
+    },
+    "hwmi": {
+      "t_25_ref": 36.5388,
+      "t_75_ref": 41.100975000000005,
+      "event_count": 800,
+      "peak_hwmi": 15.094883471151356,
+      "total_hwmi": 377.51392701945804,
+      "max_daily_magnitude": 2.7328193241162357
+    },
+    "gpd": {
+      "quantile": 0.95,
+      "threshold": 33.6151,
+      "n_exceedances": 2489,
+      "xi": -0.08689194130479719,
+      "sigma": 2.6763429641156766,
+      "log_likelihood": -4723.025164295892
+    },
+    "trend": {
+      "series": "annual_max_t_max",
+      "n_years": 137,
+      "tau": 0.2116788321167883,
+      "s_stat": 1972,
+      "p_value": 0.0002447644673436075,
+      "sen_slope": 0.021855138888888813,
+      "intercept": -3.2099105555554033
+    }
+  }
+}
