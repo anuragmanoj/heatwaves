@@ -1,0 +1,48 @@
+{
+  "repo": "anuragmanoj/heatwaves",
+  "version": 1,
+  "passes": false,
+  "safety_invariants": [
+    "forbid(unsafe_code) in crate root and CLI binary",
+    "zero external crates in Cargo.toml ([dependencies] empty)",
+    "equal-length daily series with strictly monotonic dates and t_max >= t_min when finite",
+    "NaN observations masked cleanly without poisoning subsequent rolling windows and always break heatwave streaks",
+    "all public API functions return Result<T, HeatwaveError> with zero panics on empty or degenerate inputs",
+    "POT GPD MLE enforces 1 + xi * y_j / sigma > 0 with xi -> 0 exponential limit and k < 10 ConvergenceFailed guard",
+    "tie-corrected Mann-Kendall and Theil-Sen return InsufficientData on N < 3 or all-tied series",
+    "Rust release CLI matches pure-Python baseline within 1e-6 on EHF, HWMI, GPD (xi, sigma), MK (S, p), and Theil-Sen slope at < 0.25x wall-clock time on 50,000 daily rows"
+  ],
+  "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --release && python3 benchmarks/bench.py --rows 50000 --tol 1e-6",
+  "milestones": [
+    {
+      "issue": 1,
+      "name": "Core domain, error model, and zero-dep CSV/date I/O",
+      "passes": false
+    },
+    {
+      "issue": 2,
+      "name": "Statistical primitives, calendar windowing, erfc, and Nelder-Mead",
+      "passes": false
+    },
+    {
+      "issue": 3,
+      "name": "EHF and HWMI sliding-window kernels",
+      "passes": false
+    },
+    {
+      "issue": 4,
+      "name": "POT exceedance extraction and GPD MLE engine",
+      "passes": false
+    },
+    {
+      "issue": 5,
+      "name": "Tie-corrected Mann-Kendall and Theil-Sen trend analysis",
+      "passes": false
+    },
+    {
+      "issue": 6,
+      "name": "CLI, zero-dep JSON output, benchmark harness, and verification results",
+      "passes": false
+    }
+  ]
+}
