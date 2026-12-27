@@ -1,4 +1,5 @@
-use crate::stats::quantile_type7;
+use crate::io::calendar_day_366;
+use crate::stats::{calendar_window_quantiles, quantile_type7, quantile_type7_sorted};
 use crate::{BaselineWindow, DailySeries, HeatwaveError, HeatwaveEvent};
 
 /// Minimum number of daily observations required for EHF (`30` warmup days + `3` event days).
@@ -291,4 +292,167 @@ pub fn detect_ehf_events(
     }
 
     Ok(events)
+}
+
+/// Detected Russo et al. (2014) HWMI event (`>= 3` consecutive days with `t_max > T_90(d)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HwmiEvent {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub duration: usize,
+    pub magnitude: f64,
+    pub peak_t_max: f64,
+}
+
+/// Full HWMI reference thresholds, daily magnitudes, and detected threshold events.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HwmiSeries {
+    pub t_90_by_day: [f64; 366],
+    pub t_25_ref: f64,
+    pub t_75_ref: f64,
+    pub daily_magnitude: Vec<f64>,
+    pub events: Vec<HwmiEvent>,
+    pub peak_hwmi: f64,
+    pub total_hwmi: f64,
+}
+
+/// Compute Russo et al. (2014) Heat Wave Magnitude Index (`T_90(d)` over a 31-day centered
+/// reference window and daily sub-heatwave magnitudes `M_d`).
+///
+/// Returns [`HeatwaveError::DegenerateSpread`] if `T_75_ref == T_25_ref`.
+pub fn compute_hwmi(
+    series: &DailySeries,
+    baseline: BaselineWindow,
+) -> Result<HwmiSeries, HeatwaveError> {
+    series.validate()?;
+    baseline.validate()?;
+    if series.is_empty() {
+        return Err(HeatwaveError::InsufficientData {
+            required: 1,
+            actual: 0,
+        });
+    }
+
+    let t_90_by_day = calendar_window_quantiles(&series.dates, &series.t_max, baseline, 0.90)?;
+
+    let mut base_tmax: Vec<f64> = series
+        .dates
+        .iter()
+        .zip(series.t_max.iter())
+        .filter_map(|(&d, &t)| {
+            if baseline.contains_day(d) && t.is_finite() {
+                Some(t)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if base_tmax.is_empty() {
+        return Err(HeatwaveError::InsufficientData {
+            required: 1,
+            actual: 0,
+        });
+    }
+
+    base_tmax.sort_unstable_by(f64::total_cmp);
+    let t_25_ref = quantile_type7_sorted(&base_tmax, 0.25)?;
+    let t_75_ref = quantile_type7_sorted(&base_tmax, 0.75)?;
+    let iqr = t_75_ref - t_25_ref;
+    if !iqr.is_finite() || iqr <= 0.0 {
+        return Err(HeatwaveError::DegenerateSpread {
+            detail: format!(
+                "baseline T_max interquartile range is non-positive ({t_75_ref} - {t_25_ref})"
+            ),
+        });
+    }
+
+    let mut daily_magnitude = Vec::with_capacity(series.len());
+    for &tmax in &series.t_max {
+        if !tmax.is_finite() {
+            daily_magnitude.push(f64::NAN);
+        } else if tmax > t_25_ref {
+            daily_magnitude.push((tmax - t_25_ref) / iqr);
+        } else {
+            daily_magnitude.push(0.0);
+        }
+    }
+
+    let mut events = Vec::new();
+    let mut run_start: Option<usize> = None;
+
+    let flush_hwmi = |start: usize, end: usize, events: &mut Vec<HwmiEvent>| {
+        let duration = end - start + 1;
+        if duration < MIN_HEATWAVE_DURATION {
+            return;
+        }
+        let mut magnitude = 0.0;
+        let mut peak_t_max = f64::NEG_INFINITY;
+        for (&m, &tmax) in daily_magnitude[start..=end]
+            .iter()
+            .zip(&series.t_max[start..=end])
+        {
+            magnitude += m;
+            if tmax > peak_t_max {
+                peak_t_max = tmax;
+            }
+        }
+        events.push(HwmiEvent {
+            start_idx: start,
+            end_idx: end,
+            duration,
+            magnitude,
+            peak_t_max,
+        });
+    };
+
+    for i in 0..series.len() {
+        let tmax = series.t_max[i];
+        let t90 = t_90_by_day[calendar_day_366(series.dates[i])];
+        let active = tmax.is_finite() && t90.is_finite() && tmax > t90;
+        if !active {
+            if let Some(start) = run_start.take() {
+                flush_hwmi(start, i - 1, &mut events);
+            }
+            continue;
+        }
+
+        match run_start {
+            None => run_start = Some(i),
+            Some(start) => {
+                if i64::from(series.dates[i]) - i64::from(series.dates[i - 1]) != 1 {
+                    flush_hwmi(start, i - 1, &mut events);
+                    run_start = Some(i);
+                }
+            }
+        }
+    }
+
+    if let Some(start) = run_start {
+        flush_hwmi(start, series.len() - 1, &mut events);
+    }
+
+    let peak_hwmi = events.iter().map(|e| e.magnitude).fold(0.0_f64, f64::max);
+    let total_hwmi = events.iter().map(|e| e.magnitude).sum();
+
+    Ok(HwmiSeries {
+        t_90_by_day,
+        t_25_ref,
+        t_75_ref,
+        daily_magnitude,
+        events,
+        peak_hwmi,
+        total_hwmi,
+    })
+}
+
+/// Run both EHF and HWMI kernels and return EHF heatwave events annotated with event HWMI.
+pub fn detect_heatwaves(
+    series: &DailySeries,
+    baseline: BaselineWindow,
+) -> Result<(EhfSeries, HwmiSeries, Vec<HeatwaveEvent>), HeatwaveError> {
+    let ehf = compute_ehf_series(series, baseline)?;
+    let hwmi = compute_hwmi(series, baseline)?;
+    let events = detect_ehf_events(&series.dates, &ehf.ehf, Some(&hwmi.daily_magnitude))?;
+    Ok((ehf, hwmi, events))
 }
