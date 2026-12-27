@@ -1,0 +1,9 @@
+[package]
+name = "heatwaves"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust engine for EHF, HWMI, POT GPD extreme value analysis, and Mann-Kendall/Theil-Sen trend detection"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
