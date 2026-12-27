@@ -1,4 +1,6 @@
-use crate::io::calendar_day_366;
+use std::collections::BTreeMap;
+
+use crate::io::{calendar_day_366, days_to_date};
 use crate::stats::{calendar_window_quantiles, quantile_type7, quantile_type7_sorted};
 use crate::{BaselineWindow, DailySeries, HeatwaveError, HeatwaveEvent};
 
@@ -118,8 +120,10 @@ fn compute_ehf_on_grid(daily_mean: &[f64], t_95: f64) -> EhfSeries {
     }
 }
 
-/// Compute Nairn & Fawcett (2013/2015) Excess Heat Factor (`DMI_3`, `DMI_30`, `EHI_sig`,
-/// `EHI_accl`, and `EHF`) for a daily temperature series against `baseline`.
+/// Compute Nairn & Fawcett (2013/2015) Excess Heat Factor using backward daily indexing:
+/// `DMI_3(i) = mean(T_{i-2..=i})` and `DMI_30(i) = mean(T_{i-30..=i-1})` for `i >= 30`,
+/// giving `EHI_sig = DMI_3 - T_95`, `EHI_accl = DMI_3 - DMI_30`, and
+/// `EHF = EHI_sig * max(1.0, EHI_accl)`.
 ///
 /// Missing (`NaN`) days and calendar gaps are explicitly masked so they never poison
 /// subsequent rolling windows and always break active streaks.
@@ -316,10 +320,12 @@ pub struct HwmiSeries {
     pub total_hwmi: f64,
 }
 
-/// Compute Russo et al. (2014) Heat Wave Magnitude Index (`T_90(d)` over a 31-day centered
-/// reference window and daily sub-heatwave magnitudes `M_d`).
+/// Compute Russo et al. (2014/2015) Heat Wave Magnitude Index daily (`T_90(d)` over a
+/// 31-day centered calendar reference window and daily sub-heatwave magnitudes `M_d`
+/// normalized by the 25th and 75th percentiles of baseline annual maximum `t_max`).
 ///
-/// Returns [`HeatwaveError::DegenerateSpread`] if `T_75_ref == T_25_ref`.
+/// Returns [`HeatwaveError::DegenerateSpread`] if `T_75_ref == T_25_ref` (including
+/// single-year or constant-maximum baselines).
 pub fn compute_hwmi(
     series: &DailySeries,
     baseline: BaselineWindow,
@@ -335,34 +341,37 @@ pub fn compute_hwmi(
 
     let t_90_by_day = calendar_window_quantiles(&series.dates, &series.t_max, baseline, 0.90)?;
 
-    let mut base_tmax: Vec<f64> = series
-        .dates
-        .iter()
-        .zip(series.t_max.iter())
-        .filter_map(|(&d, &t)| {
-            if baseline.contains_day(d) && t.is_finite() {
-                Some(t)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut annual_max_by_year: BTreeMap<i32, f64> = BTreeMap::new();
+    for (&day, &tmax) in series.dates.iter().zip(series.t_max.iter()) {
+        if baseline.contains_day(day) && tmax.is_finite() {
+            let (year, _, _) = days_to_date(day);
+            annual_max_by_year
+                .entry(year)
+                .and_modify(|m| {
+                    if tmax > *m {
+                        *m = tmax;
+                    }
+                })
+                .or_insert(tmax);
+        }
+    }
 
-    if base_tmax.is_empty() {
+    let mut annual_maxima: Vec<f64> = annual_max_by_year.into_values().collect();
+    if annual_maxima.is_empty() {
         return Err(HeatwaveError::InsufficientData {
             required: 1,
             actual: 0,
         });
     }
 
-    base_tmax.sort_unstable_by(f64::total_cmp);
-    let t_25_ref = quantile_type7_sorted(&base_tmax, 0.25)?;
-    let t_75_ref = quantile_type7_sorted(&base_tmax, 0.75)?;
+    annual_maxima.sort_unstable_by(f64::total_cmp);
+    let t_25_ref = quantile_type7_sorted(&annual_maxima, 0.25)?;
+    let t_75_ref = quantile_type7_sorted(&annual_maxima, 0.75)?;
     let iqr = t_75_ref - t_25_ref;
     if !iqr.is_finite() || iqr <= 0.0 {
         return Err(HeatwaveError::DegenerateSpread {
             detail: format!(
-                "baseline T_max interquartile range is non-positive ({t_75_ref} - {t_25_ref})"
+                "baseline annual-maxima interquartile range is non-positive ({t_75_ref} - {t_25_ref})"
             ),
         });
     }

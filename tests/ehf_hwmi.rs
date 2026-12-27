@@ -45,7 +45,8 @@ fn ehf_matches_exact_hand_calculated_event() {
     let series = DailySeries::new(dates, t_max, t_min).unwrap();
     let baseline = BaselineWindow::with_default_window(start, start + 29).unwrap();
 
-    let (ehf, hwmi, events) = detect_heatwaves(&series, baseline).unwrap();
+    let ehf = compute_ehf_series(&series, baseline).unwrap();
+    let events = detect_ehf_events(&series.dates, &ehf.ehf, None).unwrap();
     assert!((ehf.t_95 - 24.0).abs() < 1e-12);
     assert!(ehf.ehf[29].is_nan());
     assert!((ehf.dmi_3[30] - 79.0 / 3.0).abs() < 1e-12);
@@ -58,8 +59,7 @@ fn ehf_matches_exact_hand_calculated_event() {
     assert_eq!(ev.end_idx, 35);
     assert_eq!(ev.duration, 6);
     assert!(ev.peak_ehf > ev.ehf_at_start_check(&ehf.ehf));
-    let expected_hwmi: f64 = hwmi.daily_magnitude[30..=35].iter().sum();
-    assert!((ev.hwmi - expected_hwmi).abs() < 1e-12);
+    assert_eq!(ev.hwmi, 0.0);
 }
 
 trait EventCheckExt {
@@ -166,10 +166,18 @@ fn hwmi_detects_threshold_events_and_rejects_degenerate_spread() {
             spike_start_idx = idx;
         }
         dates.push(d);
-        let (_, month, _) = heatwaves::io::days_to_date(d);
-        let base_hi = 10.0 + 2.0 * f64::from(month);
+        let (year, month, _) = heatwaves::io::days_to_date(d);
+        // Baseline years 2015..=2017 have distinct annual maxima: 34.0, 35.0, 36.0.
+        let year_offset = match year {
+            2015 => 0.0,
+            2016 => 1.0,
+            2017 => 2.0,
+            _ => 0.0,
+        };
+        let month_delta = (i32::from(month) - 7).abs() as f64;
+        let base_hi = 34.0 - 2.0 * month_delta + year_offset;
         let hi = if d >= spike_day && d < spike_day + 4 {
-            base_hi + 15.0
+            base_hi + 5.0
         } else {
             base_hi
         };
@@ -181,14 +189,29 @@ fn hwmi_detects_threshold_events_and_rejects_degenerate_spread() {
     let base_end = date_to_days(2017, 12, 31).unwrap();
     let baseline = BaselineWindow::with_default_window(start, base_end).unwrap();
 
-    let hwmi = compute_hwmi(&series, baseline).unwrap();
+    let (_ehf, hwmi, ehf_events) = detect_heatwaves(&series, baseline).unwrap();
+    // Baseline annual maxima are [34.0, 35.0, 36.0] -> T_25 = 34.5, T_75 = 35.5, IQR = 1.0.
+    assert!((hwmi.t_25_ref - 34.5).abs() < 1e-12);
+    assert!((hwmi.t_75_ref - 35.5).abs() < 1e-12);
     assert_eq!(hwmi.events.len(), 1);
     assert_eq!(hwmi.events[0].start_idx, spike_start_idx);
     assert_eq!(hwmi.events[0].duration, 4);
-    assert!(hwmi.peak_hwmi > 0.0);
-    assert!((hwmi.total_hwmi - hwmi.events[0].magnitude).abs() < 1e-12);
+    // Spike days have T_max = 34.0 + 5.0 = 39.0 -> M_d = (39.0 - 34.5) / 1.0 = 4.5 per day -> 18.0.
+    assert!((hwmi.events[0].magnitude - 18.0).abs() < 1e-12);
+    assert!((hwmi.peak_hwmi - 18.0).abs() < 1e-12);
+    assert!((hwmi.total_hwmi - 18.0).abs() < 1e-12);
 
-    // Constant baseline T_max -> T_75 == T_25 -> DegenerateSpread.
+    assert!(!ehf_events.is_empty());
+    let spike_ehf_ev = ehf_events
+        .iter()
+        .find(|ev| ev.start_idx <= spike_start_idx && ev.end_idx >= spike_start_idx)
+        .expect("spike detected by EHF");
+    let expected_ev_hwmi: f64 = hwmi.daily_magnitude[spike_ehf_ev.start_idx..=spike_ehf_ev.end_idx]
+        .iter()
+        .sum();
+    assert!((spike_ehf_ev.hwmi - expected_ev_hwmi).abs() < 1e-12);
+
+    // Single-year or constant annual-maxima baseline -> T_75 == T_25 -> DegenerateSpread.
     let flat_dates: Vec<i32> = (0..40).map(|i| start + i).collect();
     let flat = DailySeries::new(flat_dates, vec![25.0; 40], vec![15.0; 40]).unwrap();
     let flat_base = BaselineWindow::with_default_window(start, start + 39).unwrap();

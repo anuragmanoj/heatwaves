@@ -17,9 +17,9 @@
 ## ADR-003: Hyndman-Fan Type-7 Quantiles & 366-Day Calendar Windowing
 - **Status:** Accepted
 - **Date:** 2026-12-27
-- **Summary:** Use Hyndman-Fan Type-7 linear interpolation for all empirical quantiles, 366-slot circular calendar bucketing with configurable half-width (default 15 -> 31-day centered window) for HWMI `T_90(d)`, and baseline-period `T_25`/`T_75` quartiles for daily magnitude `M_d` with a `DegenerateSpread` guard when `T_75 == T_25`.
-- **Rationale:** Type-7 matches standard NumPy/R defaults for reproducible cross-language parity, circular 366-day bucketing handles leap days and year boundaries cleanly in O(Y log Y) preprocessing plus O(N) lookup, and using baseline `T_max` quartiles stays well-defined across both short synthetic fixtures and multi-decade series.
-- **Alternatives considered:** Per-day rescanning of the full baseline (rejected as O(N * B)) and nearest-rank quantiles (rejected for step discontinuities).
+- **Summary:** Use Hyndman-Fan Type-7 linear interpolation for all empirical quantiles, 366-slot circular calendar bucketing with configurable half-width (default 15 -> 31-day centered window) for HWMI `T_90(d)`, and Russo et al. (2015) HWMId interquartile scaling (`T_25_ref`, `T_75_ref`) computed over per-year baseline annual maximum `t_max` with a `DegenerateSpread` guard when `T_75_ref == T_25_ref`.
+- **Rationale:** Type-7 matches standard NumPy/R defaults for reproducible cross-language parity, circular 366-day bucketing handles leap days and year boundaries cleanly in O(Y log Y) preprocessing plus O(N) lookup, and per-year annual maxima match Russo et al. (2015) HWMId while rejecting degenerate single-year or flat-maximum baselines.
+- **Alternatives considered:** Per-day rescanning of the full baseline (rejected as O(N * B)) and pooled daily `t_max` quartiles (rejected because pooled seasonal daily distributions understate extreme-event HWMId scaling relative to annual maxima).
 
 ## ADR-004: POT GPD MLE via Log-Scale Nelder-Mead with Exponential Limit
 - **Status:** Accepted
