@@ -1,10 +1,10 @@
 # Benchmark & Parity Verification Results
 
 - **Rows:** `50,000` daily observations (1890-01-01 to 1919-12-31 baseline)
-- **Release Build:** `0.578s`
-- **Pure Python (median of 3):** `114.29 ms`
-- **Rust CLI Subprocess (median of 3):** `16.63 ms`
-- **Runtime Ratio (Rust / Python):** `0.1456x` (`6.9x` faster; contract `< 0.25x`)
+- **Release Build:** `0.609s`
+- **Pure Python (median of 3):** `112.39 ms`
+- **Rust CLI Subprocess (median of 3):** `18.52 ms`
+- **Runtime Ratio (Rust / Python):** `0.1648x` (`6.1x` faster; contract `< 0.25x`)
 - **Max Absolute Diff:** `9.576e-08` on `gpd.sigma` (contract `<= 1e-06`)
 
 | Metric | Pure Python | Rust CLI | Abs Diff |

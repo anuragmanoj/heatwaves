@@ -42,6 +42,8 @@ def days_to_iso(days: int) -> str:
 
 def quantile_type7_sorted(sorted_vals: list[float], p: float) -> float:
     n = len(sorted_vals)
+    if n == 0:
+        raise ValueError("quantile requires at least one finite value")
     if n == 1:
         return sorted_vals[0]
     h = p * (n - 1)
@@ -61,11 +63,15 @@ def quantile_type7_sorted(sorted_vals: list[float], p: float) -> float:
 
 def quantile_type7(values: list[float], p: float) -> float:
     clean = [v for v in values if math.isfinite(v)]
+    if not clean:
+        raise ValueError("quantile requires at least one finite value")
     clean.sort()
     return quantile_type7_sorted(clean, p)
 
 
 def median_exact(values: list[float]) -> float:
+    if not values:
+        raise ValueError("median requires at least one finite value")
     s = sorted(values)
     n = len(s)
     mid = n // 2
@@ -197,6 +203,8 @@ def fit_pot_gpd_py(values: list[float], threshold: float) -> dict:
 
     mean_y = sum(exceedances) / k
     var_y = sum((y - mean_y) ** 2 for y in exceedances) / (k - 1)
+    if not math.isfinite(var_y) or var_y <= 0.0:
+        raise ValueError("degenerate zero-variance exceedances cannot be fit to GPD")
     max_y = max(exceedances)
     ratio = (mean_y * mean_y) / var_y
     xi0 = max(-0.45, min(2.0, 0.5 * (1.0 - ratio)))
@@ -211,7 +219,8 @@ def fit_pot_gpd_py(values: list[float], threshold: float) -> dict:
         sigma0, xi0 = mean_y, 0.0
 
     exp_ll = gpd_log_likelihood(exceedances, mean_y, 0.0)
-    assert exp_ll is not None
+    if exp_ll is None:
+        raise RuntimeError("exponential baseline log-likelihood is non-finite")
 
     def obj(pt: list[float]) -> float:
         log_s, xi = pt[0], pt[1]
@@ -225,13 +234,18 @@ def fit_pot_gpd_py(values: list[float], threshold: float) -> dict:
         p2, v2, c2 = nelder_mead_2d((math.log(mean_y), 0.0), (0.1, 0.1), obj)
         if c2 and ((not conv) or v2 < val):
             params, val, conv = p2, v2, c2
+    if not conv:
+        raise RuntimeError("Nelder-Mead did not converge within iteration budget")
 
     sigma = math.exp(params[0])
     xi = params[1]
     ll = gpd_log_likelihood(exceedances, sigma, xi)
-    assert ll is not None
+    if ll is None:
+        raise RuntimeError("fitted GPD parameters violate support condition")
     if abs(xi) < 1e-6 and exp_ll >= ll:
         xi, sigma, ll = 0.0, mean_y, exp_ll
+    if ll < exp_ll - 1e-9:
+        raise RuntimeError("fitted log-likelihood is below exponential baseline")
 
     return {
         "threshold": threshold,
@@ -243,7 +257,14 @@ def fit_pot_gpd_py(values: list[float], threshold: float) -> dict:
 
 
 def mann_kendall_theil_sen_xy_py(times: list[float], values: list[float]) -> dict:
+    if len(times) != len(values):
+        raise ValueError(f"length mismatch: times={len(times)}, values={len(values)}")
     n = len(values)
+    if n < 3:
+        raise ValueError(f"Mann-Kendall/Theil-Sen requires at least 3 points, got {n}")
+    for i in range(1, n):
+        if times[i] <= times[i - 1]:
+            raise ValueError(f"times must be strictly increasing at index {i}")
     s = 0
     for i in range(n):
         xi = values[i]
@@ -268,6 +289,8 @@ def mann_kendall_theil_sen_xy_py(times: list[float], values: list[float]) -> dic
         tie_term += run_len * (run_len - 1) * (2 * run_len + 5)
 
     var_s = (n * (n - 1) * (2 * n + 5) - tie_term) / 18.0
+    if var_s <= 0.0:
+        raise ValueError("all-tied series has zero Mann-Kendall variance")
     tau = s / (0.5 * n * (n - 1))
     if s > 0:
         z = (s - 1) / math.sqrt(var_s)

@@ -37,6 +37,6 @@ python3 benchmarks/bench.py --rows 50000 --tol 1e-6
 ```
 
 Latest measured run on `50,000` daily rows (`benchmarks/results/latest.md`):
-- **Release build:** `0.58s` (`0` external crates, `0` unsafe blocks)
-- **Wall-clock median (3 trials):** Rust CLI subprocess `16.63 ms` vs pure-Python stdlib `114.29 ms` (`0.1456x` runtime, `6.9x` faster)
+- **Release build:** `0.61s` (`0` external crates, `0` unsafe blocks)
+- **Wall-clock median (3 trials):** Rust CLI subprocess `18.52 ms` vs pure-Python stdlib `112.39 ms` (`0.1648x` runtime, `6.1x` faster)
 - **Numerical parity:** max absolute difference `9.576e-08` across EHF, HWMId, POT GPD `(xi, sigma)`, Mann-Kendall `(S, p)`, and Theil-Sen slope (contract `<= 1e-6`)

@@ -232,12 +232,11 @@ fn update_quote_state(chunk: &str, in_quotes: &mut bool, at_field_start: &mut bo
 
 fn finish_quoted_record<R: BufRead>(
     reader: &mut R,
-    first: &str,
+    mut record: String,
     line_buf: &mut String,
     line_num: &mut usize,
     start_line: usize,
 ) -> Result<String, HeatwaveError> {
-    let mut record = first.to_string();
     let mut in_quotes = false;
     let mut at_field_start = true;
     update_quote_state(&record, &mut in_quotes, &mut at_field_start);
@@ -285,7 +284,7 @@ fn read_next_record<R: BufRead>(
         }
 
         let first_owned = first.to_string();
-        let record = finish_quoted_record(reader, &first_owned, line_buf, line_num, start_line)?;
+        let record = finish_quoted_record(reader, first_owned, line_buf, line_num, start_line)?;
         return Ok(Some((start_line, record)));
     }
 }
@@ -417,7 +416,7 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
             let first_owned = trimmed.to_string();
             let record = finish_quoted_record(
                 &mut reader,
-                &first_owned,
+                first_owned,
                 &mut line_buf,
                 &mut line_num,
                 rec_line,
