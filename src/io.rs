@@ -1,12 +1,47 @@
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::{BaselineWindow, DailySeries, GpdFit, HeatwaveError, HeatwaveEvent, TrendResult};
 
 const MIN_YEAR: i32 = -9999;
 const MAX_YEAR: i32 = 9999;
+
+/// Maximum UTF-8 bytes copied verbatim into diagnostic error previews.
+const MAX_ERROR_PREVIEW_BYTES: usize = 64;
+
+/// Maximum byte length allowed for a single logical CSV record (1 MiB).
+const MAX_CSV_RECORD_BYTES: usize = 1_048_576;
+
+fn bounded_preview(raw: &str) -> String {
+    if raw.len() <= MAX_ERROR_PREVIEW_BYTES {
+        return raw.to_string();
+    }
+    let mut end = MAX_ERROR_PREVIEW_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes)", &raw[..end], raw.len())
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+    line_num: usize,
+) -> Result<usize, HeatwaveError> {
+    buf.clear();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let bytes = reader.by_ref().take(limit).read_line(buf)?;
+    if bytes > max_bytes {
+        return Err(HeatwaveError::CsvParseError {
+            line: line_num,
+            detail: format!("CSV record exceeds maximum size of {max_bytes} bytes"),
+        });
+    }
+    Ok(bytes)
+}
 
 /// Cumulative days before each month in a 366-day leap calendar (`0..=335`).
 const MONTH_OFFSET_LEAP: [usize; 12] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335];
@@ -84,50 +119,33 @@ pub fn calendar_day_366(days: i32) -> usize {
 
 /// Parse a strict ISO-8601 `YYYY-MM-DD` (or `-YYYY-MM-DD` for years `-9999..=-1`) date string.
 pub fn parse_iso_date(raw: &str) -> Result<i32, HeatwaveError> {
+    let invalid = || HeatwaveError::InvalidDate {
+        raw: bounded_preview(raw),
+    };
     let (neg, body) = match raw.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, raw),
     };
     let bytes = body.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err(HeatwaveError::InvalidDate {
-            raw: raw.to_string(),
-        });
+        return Err(invalid());
     }
     if !bytes[0..4].iter().all(u8::is_ascii_digit)
         || !bytes[5..7].iter().all(u8::is_ascii_digit)
         || !bytes[8..10].iter().all(u8::is_ascii_digit)
     {
-        return Err(HeatwaveError::InvalidDate {
-            raw: raw.to_string(),
-        });
+        return Err(invalid());
     }
 
-    let abs_year = body[0..4]
-        .parse::<i32>()
-        .map_err(|_| HeatwaveError::InvalidDate {
-            raw: raw.to_string(),
-        })?;
+    let abs_year = body[0..4].parse::<i32>().map_err(|_| invalid())?;
     if neg && abs_year == 0 {
-        return Err(HeatwaveError::InvalidDate {
-            raw: raw.to_string(),
-        });
+        return Err(invalid());
     }
     let year = if neg { -abs_year } else { abs_year };
-    let month = body[5..7]
-        .parse::<u8>()
-        .map_err(|_| HeatwaveError::InvalidDate {
-            raw: raw.to_string(),
-        })?;
-    let day = body[8..10]
-        .parse::<u8>()
-        .map_err(|_| HeatwaveError::InvalidDate {
-            raw: raw.to_string(),
-        })?;
+    let month = body[5..7].parse::<u8>().map_err(|_| invalid())?;
+    let day = body[8..10].parse::<u8>().map_err(|_| invalid())?;
 
-    date_to_days(year, month, day).map_err(|_| HeatwaveError::InvalidDate {
-        raw: raw.to_string(),
-    })
+    date_to_days(year, month, day).map_err(|_| invalid())
 }
 
 /// Format a proleptic Gregorian day index as `YYYY-MM-DD` (with leading `-` for negative years).
@@ -242,8 +260,14 @@ fn finish_quoted_record<R: BufRead>(
     update_quote_state(&record, &mut in_quotes, &mut at_field_start);
 
     while in_quotes {
-        line_buf.clear();
-        let more = reader.read_line(line_buf)?;
+        let remaining = MAX_CSV_RECORD_BYTES.saturating_sub(record.len());
+        if remaining == 0 {
+            return Err(HeatwaveError::CsvParseError {
+                line: start_line,
+                detail: format!("CSV record exceeds maximum size of {MAX_CSV_RECORD_BYTES} bytes"),
+            });
+        }
+        let more = read_line_bounded(reader, line_buf, remaining, *line_num + 1)?;
         if more == 0 {
             return Err(HeatwaveError::CsvParseError {
                 line: start_line,
@@ -252,6 +276,12 @@ fn finish_quoted_record<R: BufRead>(
         }
         *line_num += 1;
         let cont = line_buf.trim_end_matches(['\r', '\n']);
+        if record.len().saturating_add(1).saturating_add(cont.len()) > MAX_CSV_RECORD_BYTES {
+            return Err(HeatwaveError::CsvParseError {
+                line: start_line,
+                detail: format!("CSV record exceeds maximum size of {MAX_CSV_RECORD_BYTES} bytes"),
+            });
+        }
         record.push('\n');
         record.push_str(cont);
         update_quote_state(cont, &mut in_quotes, &mut at_field_start);
@@ -268,8 +298,7 @@ fn read_next_record<R: BufRead>(
     strip_bom: bool,
 ) -> Result<Option<(usize, String)>, HeatwaveError> {
     loop {
-        line_buf.clear();
-        let bytes = reader.read_line(line_buf)?;
+        let bytes = read_line_bounded(reader, line_buf, MAX_CSV_RECORD_BYTES, *line_num + 1)?;
         if bytes == 0 {
             return Ok(None);
         }
@@ -303,12 +332,18 @@ fn parse_temp_field(raw: &str, line_num: usize, col: &str) -> Result<f64, Heatwa
         .parse::<f64>()
         .map_err(|_| HeatwaveError::CsvParseError {
             line: line_num,
-            detail: format!("invalid numeric value '{trimmed}' in column '{col}'"),
+            detail: format!(
+                "invalid numeric value '{}' in column '{col}'",
+                bounded_preview(trimmed)
+            ),
         })?;
     if !val.is_finite() {
         return Err(HeatwaveError::CsvParseError {
             line: line_num,
-            detail: format!("non-finite value '{trimmed}' in column '{col}'"),
+            detail: format!(
+                "non-finite value '{}' in column '{col}'",
+                bounded_preview(trimmed)
+            ),
         });
     }
     Ok(val)
@@ -369,8 +404,12 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
     let mut t_min = Vec::new();
 
     loop {
-        line_buf.clear();
-        let bytes = reader.read_line(&mut line_buf)?;
+        let bytes = read_line_bounded(
+            &mut reader,
+            &mut line_buf,
+            MAX_CSV_RECORD_BYTES,
+            line_num + 1,
+        )?;
         if bytes == 0 {
             break;
         }
@@ -407,7 +446,7 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
             let day =
                 parse_iso_date(date_field.trim()).map_err(|_| HeatwaveError::CsvParseError {
                     line: rec_line,
-                    detail: format!("invalid ISO date '{}'", date_field.trim()),
+                    detail: format!("invalid ISO date '{}'", bounded_preview(date_field.trim())),
                 })?;
             let hi = parse_temp_field(tmax_field, rec_line, "t_max")?;
             let lo = parse_temp_field(tmin_field, rec_line, "t_min")?;
@@ -431,7 +470,10 @@ pub fn read_daily_csv<R: BufRead>(mut reader: R) -> Result<DailySeries, Heatwave
             let day = parse_iso_date(fields[date_idx].trim()).map_err(|_| {
                 HeatwaveError::CsvParseError {
                     line: rec_line,
-                    detail: format!("invalid ISO date '{}'", fields[date_idx].trim()),
+                    detail: format!(
+                        "invalid ISO date '{}'",
+                        bounded_preview(fields[date_idx].trim())
+                    ),
                 }
             })?;
             let hi = parse_temp_field(&fields[tmax_idx], rec_line, "t_max")?;

@@ -205,7 +205,7 @@ impl DailySeries {
         let mut means = Vec::with_capacity(self.dates.len());
         for (&tmax, &tmin) in self.t_max.iter().zip(self.t_min.iter()) {
             if tmax.is_finite() && tmin.is_finite() {
-                means.push(0.5 * (tmax + tmin));
+                means.push(tmax.midpoint(tmin));
             } else {
                 means.push(f64::NAN);
             }

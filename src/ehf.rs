@@ -32,7 +32,7 @@ struct MaskedPrefixSum {
 }
 
 impl MaskedPrefixSum {
-    fn new(values: &[f64]) -> Self {
+    fn new(values: &[f64]) -> Result<Self, HeatwaveError> {
         let n = values.len();
         let mut sum = Vec::with_capacity(n + 1);
         let mut comp = Vec::with_capacity(n + 1);
@@ -42,6 +42,12 @@ impl MaskedPrefixSum {
         nan_count.push(0);
 
         for (i, &x) in values.iter().enumerate() {
+            if x.is_infinite() {
+                return Err(HeatwaveError::NonFiniteValue {
+                    index: i,
+                    field: "daily_mean",
+                });
+            }
             if x.is_finite() {
                 let s_prev = sum[i];
                 let t = s_prev + x;
@@ -50,8 +56,15 @@ impl MaskedPrefixSum {
                 } else {
                     (x - t) + s_prev
                 };
+                let c_next = comp[i] + delta;
+                if !t.is_finite() || !delta.is_finite() || !c_next.is_finite() {
+                    return Err(HeatwaveError::NonFiniteValue {
+                        index: i,
+                        field: "ehf_prefix_sum",
+                    });
+                }
                 sum.push(t);
-                comp.push(comp[i] + delta);
+                comp.push(c_next);
                 nan_count.push(nan_count[i]);
             } else {
                 sum.push(sum[i]);
@@ -60,19 +73,26 @@ impl MaskedPrefixSum {
             }
         }
 
-        Self {
+        Ok(Self {
             sum,
             comp,
             nan_count,
-        }
+        })
     }
 
-    fn window_mean(&self, start: usize, end: usize) -> f64 {
+    fn window_mean(&self, start: usize, end: usize) -> Result<f64, HeatwaveError> {
         if start >= end || self.nan_count[end] != self.nan_count[start] {
-            return f64::NAN;
+            return Ok(f64::NAN);
         }
         let total = (self.sum[end] - self.sum[start]) + (self.comp[end] - self.comp[start]);
-        total / (end - start) as f64
+        let mean = total / (end - start) as f64;
+        if !total.is_finite() || !mean.is_finite() {
+            return Err(HeatwaveError::NonFiniteValue {
+                index: end.saturating_sub(1),
+                field: "ehf_window_mean",
+            });
+        }
+        Ok(mean)
     }
 }
 
@@ -82,9 +102,16 @@ fn is_contiguous_daily(dates: &[i32]) -> bool {
         .all(|w| i64::from(w[1]) - i64::from(w[0]) == 1)
 }
 
-fn compute_ehf_on_grid(daily_mean: &[f64], t_95: f64) -> EhfSeries {
+fn compute_ehf_on_grid(daily_mean: &[f64], t_95: f64) -> Result<EhfSeries, HeatwaveError> {
+    if !t_95.is_finite() {
+        return Err(HeatwaveError::InvalidParameter {
+            name: "t_95",
+            detail: format!("t_95 must be finite, got {t_95}"),
+        });
+    }
+
     let n = daily_mean.len();
-    let prefix = MaskedPrefixSum::new(daily_mean);
+    let prefix = MaskedPrefixSum::new(daily_mean)?;
 
     let mut dmi_3 = vec![f64::NAN; n];
     let mut dmi_30 = vec![f64::NAN; n];
@@ -93,31 +120,50 @@ fn compute_ehf_on_grid(daily_mean: &[f64], t_95: f64) -> EhfSeries {
     let mut ehf = vec![f64::NAN; n];
 
     for (i, slot) in dmi_3.iter_mut().enumerate().skip(2) {
-        *slot = prefix.window_mean(i - 2, i + 1);
+        *slot = prefix.window_mean(i - 2, i + 1)?;
     }
 
     for i in 30..n {
         let m3 = dmi_3[i];
-        let m30 = prefix.window_mean(i - 30, i);
+        let m30 = prefix.window_mean(i - 30, i)?;
         dmi_30[i] = m30;
         if m3.is_finite() && m30.is_finite() {
             let sig = m3 - t_95;
+            if !sig.is_finite() {
+                return Err(HeatwaveError::NonFiniteValue {
+                    index: i,
+                    field: "ehi_sig",
+                });
+            }
             let accl = m3 - m30;
+            if !accl.is_finite() {
+                return Err(HeatwaveError::NonFiniteValue {
+                    index: i,
+                    field: "ehi_accl",
+                });
+            }
             let accl_factor = if accl > 1.0 { accl } else { 1.0 };
+            let val = sig * accl_factor;
+            if !val.is_finite() {
+                return Err(HeatwaveError::NonFiniteValue {
+                    index: i,
+                    field: "ehf",
+                });
+            }
             ehi_sig[i] = sig;
             ehi_accl[i] = accl;
-            ehf[i] = sig * accl_factor;
+            ehf[i] = val;
         }
     }
 
-    EhfSeries {
+    Ok(EhfSeries {
         t_95,
         dmi_3,
         dmi_30,
         ehi_sig,
         ehi_accl,
         ehf,
-    }
+    })
 }
 
 /// Compute Nairn & Fawcett (2013/2015) Excess Heat Factor using backward daily indexing:
@@ -156,7 +202,7 @@ pub fn compute_ehf_series(
     let t_95 = quantile_type7(&baseline_means, 0.95)?;
 
     if is_contiguous_daily(&series.dates) {
-        return Ok(compute_ehf_on_grid(&daily_mean, t_95));
+        return compute_ehf_on_grid(&daily_mean, t_95);
     }
 
     let first_day = i64::from(series.dates[0]);
@@ -175,7 +221,7 @@ pub fn compute_ehf_series(
         grid[offset] = mean;
     }
 
-    let full = compute_ehf_on_grid(&grid, t_95);
+    let full = compute_ehf_on_grid(&grid, t_95)?;
     let n = series.len();
     let mut dmi_3 = Vec::with_capacity(n);
     let mut dmi_30 = Vec::with_capacity(n);
@@ -377,11 +423,18 @@ pub fn compute_hwmi(
     }
 
     let mut daily_magnitude = Vec::with_capacity(series.len());
-    for &tmax in &series.t_max {
+    for (idx, &tmax) in series.t_max.iter().enumerate() {
         if !tmax.is_finite() {
             daily_magnitude.push(f64::NAN);
         } else if tmax > t_25_ref {
-            daily_magnitude.push((tmax - t_25_ref) / iqr);
+            let mag = (tmax - t_25_ref) / iqr;
+            if !mag.is_finite() {
+                return Err(HeatwaveError::NonFiniteValue {
+                    index: idx,
+                    field: "hwmi_magnitude",
+                });
+            }
+            daily_magnitude.push(mag);
         } else {
             daily_magnitude.push(0.0);
         }
