@@ -31,15 +31,20 @@ fn read_line_bounded<R: BufRead>(
     max_bytes: usize,
     line_num: usize,
 ) -> Result<usize, HeatwaveError> {
-    buf.clear();
+    let mut raw = std::mem::take(buf).into_bytes();
+    raw.clear();
     let limit = (max_bytes as u64).saturating_add(1);
-    let bytes = reader.by_ref().take(limit).read_line(buf)?;
+    let bytes = reader.by_ref().take(limit).read_until(b'\n', &mut raw)?;
     if bytes > max_bytes {
         return Err(HeatwaveError::CsvParseError {
             line: line_num,
             detail: format!("CSV record exceeds maximum size of {max_bytes} bytes"),
         });
     }
+    *buf = String::from_utf8(raw).map_err(|_| HeatwaveError::CsvParseError {
+        line: line_num,
+        detail: "invalid UTF-8 sequence in CSV record".to_string(),
+    })?;
     Ok(bytes)
 }
 

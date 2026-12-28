@@ -89,6 +89,16 @@ fn oversized_csv_records_and_cells_are_bounded() {
     let err = read_daily_csv(Cursor::new(huge_line.as_bytes())).unwrap_err();
     assert!(matches!(err, HeatwaveError::CsvParseError { line: 2, .. }));
 
+    // Multibyte UTF-8 character straddling the 1 MiB record boundary must return CsvParseError, not IoError.
+    let mut utf8_boundary = String::from("date,t_max,t_min\n");
+    utf8_boundary.push_str(&"a".repeat(1_048_576));
+    utf8_boundary.push_str("é,30.0,20.0\n");
+    let err_utf8 = read_daily_csv(Cursor::new(utf8_boundary.as_bytes())).unwrap_err();
+    assert!(matches!(
+        err_utf8,
+        HeatwaveError::CsvParseError { line: 2, .. }
+    ));
+
     let mut unclosed = String::from("date,t_max,t_min\n\"2020-01-01");
     for _ in 0..2000 {
         unclosed.push('\n');
